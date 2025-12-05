@@ -1,0 +1,318 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>Zero-backend WebRTC demo (vanilla)</title>
+<style>
+  :root{font-family:system-ui,-apple-system,Segoe UI,Roboto,"Helvetica Neue",Arial; color:#111}
+  body{margin:0;display:flex;flex-direction:column;gap:12px;padding:18px;max-width:980px}
+  h1{font-size:18px;margin:0 0 6px}
+  .videos{display:flex;gap:12px}
+  video{width:48%;background:#000;border-radius:8px;box-shadow:0 6px 18px rgba(0,0,0,.12)}
+  .panel{display:flex;gap:12px;flex-wrap:wrap}
+  .controls{display:flex;flex-direction:column;gap:8px;min-width:320px}
+  textarea{width:100%;min-height:80px;resize:vertical;padding:8px;border-radius:6px;border:1px solid #ddd}
+  input,button,select{padding:8px;border-radius:6px;border:1px solid #bbb;background:white}
+  .row{display:flex;gap:8px}
+  .chat{border:1px solid #eee;padding:8px;border-radius:6px;max-height:220px;overflow:auto;background:#fafafa}
+  .msg{margin:6px 0;padding:6px;border-radius:6px}
+  .me{background:#def;align-self:flex-end}
+  .peer{background:#f3f3f3}
+  footer{font-size:12px;color:#666;margin-top:6px}
+  small.note{color:#666}
+</style>
+</head>
+<body>
+<h1>Zero-backend WebRTC demo (vanilla JS)</h1>
+<p class="note">No libs — manual signaling (copy/paste). Uses STUN: <code>stun:stun.l.google.com:19302</code>. Works on HTTPS or localhost.</p>
+
+<div class="videos">
+  <video id="localVideo" autoplay muted playsinline></video>
+  <video id="remoteVideo" autoplay playsinline></video>
+</div>
+
+<div class="panel">
+  <div class="controls">
+    <div class="row">
+      <button id="startCam">Start camera</button>
+      <button id="stopCam" disabled>Stop camera</button>
+    </div>
+
+    <div class="row">
+      <button id="createOffer">Create Offer → (copy & paste)</button>
+      <button id="createAnswer" disabled>Create Answer → (copy & paste)</button>
+    </div>
+
+    <label>Local SDP (send to peer)</label>
+    <textarea id="localSDP" placeholder="Offer/Answer will appear here" readonly></textarea>
+
+    <label>Remote SDP (paste peer's SDP & click Apply)</label>
+    <textarea id="remoteSDP" placeholder="Paste peer's offer or answer here"></textarea>
+    <div class="row">
+      <button id="applyRemote">Apply remote SDP</button>
+      <button id="restartIce" title="Restart ICE (advanced)">Restart ICE</button>
+    </div>
+  </div>
+
+  <div style="flex:1;min-width:320px;">
+    <label>Data channel chat</label>
+    <div class="chat" id="chat"></div>
+    <div class="row" style="margin-top:8px;">
+      <input id="chatInput" placeholder="Type message..." />
+      <button id="sendBtn">Send</button>
+    </div>
+
+    <hr style="margin:10px 0" />
+
+    <div>
+      <small><b>How to connect (manual signaling):</b></small>
+      <ol>
+        <li>Open this page in two browsers/devices (A and B).</li>
+        <li>Both click <em>Start camera</em> (optional for video).</li>
+        <li>On A click <em>Create Offer</em>. Copy the contents of <em>Local SDP</em>.</li>
+        <li>On B paste that into <em>Remote SDP</em> and click <em>Apply remote SDP</em> — then click <em>Create Answer</em> on B, copy B's Local SDP and paste it into A's <em>Remote SDP</em> and click <em>Apply remote SDP</em>.</li>
+        <li>ICE will be bundled into the SDPs (we wait for ICE gathering to complete before showing SDP), so after exchange the connection should establish.</li>
+      </ol>
+      <small class="note">Works across networks if peers can reach each other directly (NATs may block — for robust NAT traversal you need a TURN server).</small>
+    </div>
+  </div>
+</div>
+
+<footer>
+  <small>Published to GitHub Pages? Open the page over HTTPS or use <code>localhost</code>. This demo uses a public STUN server only.</small>
+</footer>
+
+<script>
+/*
+  Zero-backend WebRTC demo (vanilla JS).
+  - Manual copy/paste signaling (no server)
+  - Uses STUN server for ICE
+  - Waits for ICE gathering to complete before showing SDP so SDP contains candidates
+*/
+
+const localVideo = document.getElementById('localVideo');
+const remoteVideo = document.getElementById('remoteVideo');
+const startCam = document.getElementById('startCam');
+const stopCam = document.getElementById('stopCam');
+const createOfferBtn = document.getElementById('createOffer');
+const createAnswerBtn = document.getElementById('createAnswer');
+const localSDP = document.getElementById('localSDP');
+const remoteSDP = document.getElementById('remoteSDP');
+const applyRemote = document.getElementById('applyRemote');
+const chat = document.getElementById('chat');
+const chatInput = document.getElementById('chatInput');
+const sendBtn = document.getElementById('sendBtn');
+const restartIce = document.getElementById('restartIce');
+
+let pc = null;
+let dc = null;
+let localStream = null;
+const STUN_SERVERS = [{ urls: 'stun:stun.l.google.com:19302' }];
+
+// utility: append chat message
+function addMessage(text, who='peer') {
+  const d = document.createElement('div');
+  d.className = 'msg ' + (who === 'me' ? 'me' : 'peer');
+  d.textContent = text;
+  chat.appendChild(d);
+  chat.scrollTop = chat.scrollHeight;
+}
+
+// start camera
+startCam.onclick = async () => {
+  try {
+    localStream = await navigator.mediaDevices.getUserMedia({ video: true, audio: true });
+    localVideo.srcObject = localStream;
+    startCam.disabled = true;
+    stopCam.disabled = false;
+  } catch (e) {
+    alert('getUserMedia failed: ' + e);
+  }
+};
+
+stopCam.onclick = () => {
+  if (localStream) {
+    localStream.getTracks().forEach(t => t.stop());
+    localStream = null;
+    localVideo.srcObject = null;
+    startCam.disabled = false;
+    stopCam.disabled = true;
+  }
+};
+
+// create a new RTCPeerConnection and wire handlers
+function makePeerConnection(isOfferer=false) {
+  pc = new RTCPeerConnection({ iceServers: STUN_SERVERS });
+
+  // remote tracks -> show
+  pc.ontrack = (evt) => {
+    // attach first stream/track to remoteVideo
+    if (remoteVideo.srcObject !== evt.streams[0]) {
+      remoteVideo.srcObject = evt.streams[0];
+    }
+  };
+
+  // show when connection state changes (helpful for debugging)
+  pc.onconnectionstatechange = () => console.log('ConnectionState:', pc.connectionState);
+
+  // data channel (if remote created)
+  pc.ondatachannel = (evt) => {
+    dc = evt.channel;
+    setupDataChannel();
+  };
+
+  // add local tracks if we have camera
+  if (localStream) {
+    localStream.getTracks().forEach(track => pc.addTrack(track, localStream));
+  }
+
+  return pc;
+}
+
+// prepare data channel and UI
+function setupDataChannel() {
+  dc.onopen = () => { addMessage('Data channel open — you can send messages', 'peer'); };
+  dc.onmessage = (evt) => addMessage(evt.data, 'peer');
+  dc.onclose = () => addMessage('Data channel closed', 'peer');
+  dc.onerror = (e) => console.log('DC error', e);
+}
+
+// Wait until ICE gathering is complete (so SDP has candidates)
+function waitForIceGatheringComplete(pc, timeout = 5000) {
+  return new Promise((resolve) => {
+    if (pc.iceGatheringState === 'complete') {
+      resolve();
+    } else {
+      const handler = () => {
+        if (pc.iceGatheringState === 'complete') {
+          pc.removeEventListener('icegatheringstatechange', handler);
+          resolve();
+        }
+      };
+      pc.addEventListener('icegatheringstatechange', handler);
+      // safety timeout
+      setTimeout(() => resolve(), timeout);
+    }
+  });
+}
+
+// Create offer (A)
+createOfferBtn.onclick = async () => {
+  createOfferBtn.disabled = true;
+  try {
+    makePeerConnection(true);
+
+    // create data channel (offerer side)
+    dc = pc.createDataChannel('chat');
+    setupDataChannel();
+
+    const offer = await pc.createOffer();
+    await pc.setLocalDescription(offer);
+
+    // wait for ICE gathering so localDescription contains candidates
+    await waitForIceGatheringComplete(pc, 8000);
+
+    localSDP.value = JSON.stringify(pc.localDescription);
+    createAnswerBtn.disabled = false;
+  } catch (e) {
+    alert('Error creating offer: ' + e);
+    createOfferBtn.disabled = false;
+  }
+};
+
+// Create answer (B) — expects remote offer applied already
+createAnswerBtn.onclick = async () => {
+  createAnswerBtn.disabled = true;
+  try {
+    // if pc isn't created, make it
+    if (!pc) makePeerConnection(false);
+
+    const answer = await pc.createAnswer();
+    await pc.setLocalDescription(answer);
+
+    await waitForIceGatheringComplete(pc, 8000);
+
+    localSDP.value = JSON.stringify(pc.localDescription);
+  } catch (e) {
+    alert('Error creating answer: ' + e);
+    createAnswerBtn.disabled = false;
+  }
+};
+
+// Apply remote SDP (paste offer or answer JSON)
+applyRemote.onclick = async () => {
+  if (!remoteSDP.value) {
+    alert('Paste remote SDP into the textarea first.');
+    return;
+  }
+  try {
+    const obj = JSON.parse(remoteSDP.value.trim());
+
+    // If remote is an offer, create pc and set remote -> enable creating answer
+    if (obj.type === 'offer') {
+      // create pc if needed
+      if (!pc) makePeerConnection(false);
+
+      await pc.setRemoteDescription(obj);
+
+      // Now that remote offer applied we can create answer (user action)
+      createAnswerBtn.disabled = false;
+      addMessage('Remote offer applied. Click "Create Answer" and paste answer back to offerer.', 'peer');
+
+    } else if (obj.type === 'answer') {
+      // if it's an answer, set remote description
+      if (!pc) {
+        alert('No peer connection exists here. Create an offer first on this side.');
+        return;
+      }
+      await pc.setRemoteDescription(obj);
+      addMessage('Remote answer applied. Connection should establish shortly if ICE succeeded.', 'peer');
+    } else {
+      alert('Remote SDP must be an object with type "offer" or "answer". Paste the JSON produced by the other peer.');
+    }
+  } catch (e) {
+    alert('Failed to parse/apply remote SDP: ' + e);
+  }
+};
+
+// Chat send
+sendBtn.onclick = () => {
+  const txt = chatInput.value.trim();
+  if (!txt) return;
+  if (!dc || dc.readyState !== 'open') {
+    addMessage('Data channel not open, message not sent', 'me');
+    return;
+  }
+  dc.send(txt);
+  addMessage(txt, 'me');
+  chatInput.value = '';
+};
+
+// enable pressing Enter to send
+chatInput.addEventListener('keydown', (e) => {
+  if (e.key === 'Enter' && !e.shiftKey) {
+    e.preventDefault();
+    sendBtn.click();
+  }
+});
+
+// optional restart ICE (for advanced users who swapped networks)
+restartIce.onclick = async () => {
+  if (!pc) { alert('No RTCPeerConnection to restart.'); return; }
+  try {
+    await pc.restartIce();
+    alert('ICE restart signalled; you may need to exchange SDPs again.');
+  } catch (e) {
+    alert('restartIce failed: ' + e);
+  }
+};
+
+// tidy up when window unloads
+window.addEventListener('beforeunload', () => {
+  if (pc) pc.close();
+  if (localStream) localStream.getTracks().forEach(t => t.stop());
+});
+</script>
+</body>
+</html>
